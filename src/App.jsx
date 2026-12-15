@@ -44,8 +44,16 @@ import {
  * ============================================================================
  */
 
-const DEFAULT_GEMINI_MODEL = 'gemini-3-flash-preview';
+const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+const FALLBACK_GEMINI_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3-flash-preview',
+  'gemini-flash-latest',
+  'gemini-2.0-flash'
+];
 const SESSION_API_KEY_STORAGE = 'vcs_gemini_session_key_v1';
+const DISCOVERED_MODELS_CACHE = new Map();
+let LAST_HEALTHY_GEMINI_MODEL = '';
 
 const CLIPPING_STYLES = {
   'atmospheric-cinematic': {
@@ -647,10 +655,11 @@ const StudioDB = {
       tx.objectStore('projects').delete(projectId);
       const clipStore = tx.objectStore('clips');
       const blobStore = tx.objectStore('blobs');
-      const idx = clipStore.index('projectId');
-      const req = idx.getAllKeys(projectId);
+      const clipIndex = clipStore.index('projectId');
+      const req = clipIndex.getAllKeys(projectId);
       req.onsuccess = () => {
-        for (const key of req.result || []) {
+        const keys = req.result || [];
+        for (const key of keys) {
           MEMORY_BLOB_CACHE.delete(key);
           clipStore.delete(key);
           blobStore.delete(key);
@@ -658,65 +667,6 @@ const StudioDB = {
       };
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => reject(tx.error);
-    });
-  },
-
-  async getSettings() {
-    const db = await openStudioDB();
-    return new Promise((resolve) => {
-      const tx = db.transaction(['settings'], 'readonly');
-      const req = tx.objectStore('settings').get('app_defaults');
-      req.onsuccess = () =>
-        resolve(
-          req.result || {
-            id: 'app_defaults',
-            defaultResolution: '720p',
-            defaultDuration: 'context',
-            defaultQuantity: 5,
-            geminiModel: DEFAULT_GEMINI_MODEL,
-            renderSpeedMode: 'realtime'
-          }
-        );
-      req.onerror = () =>
-        resolve({
-          id: 'app_defaults',
-          defaultResolution: '720p',
-          defaultDuration: 'context',
-          defaultQuantity: 5,
-          geminiModel: DEFAULT_GEMINI_MODEL,
-          renderSpeedMode: 'realtime'
-        });
-    });
-  },
-
-  async saveSettings(settings) {
-    const db = await openStudioDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(['settings'], 'readwrite');
-      tx.objectStore('settings').put({ ...settings, id: 'app_defaults' });
-      tx.oncomplete = () => resolve(settings);
-      tx.onerror = () => reject(tx.error);
-    });
-  },
-
-  async getStorageStats() {
-    const db = await openStudioDB();
-    return new Promise((resolve) => {
-      const tx = db.transaction(['projects', 'clips', 'blobs'], 'readonly');
-      const pReq = tx.objectStore('projects').count();
-      const cReq = tx.objectStore('clips').count();
-      const bReq = tx.objectStore('blobs').getAll();
-      tx.oncomplete = () => {
-        const blobs = bReq.result || [];
-        const totalBytes = blobs.reduce((acc, b) => acc + (b.size || b.blob?.size || 0), 0);
-        resolve({
-          projectCount: pReq.result || 0,
-          clipCount: cReq.result || 0,
-          blobCount: blobs.length,
-          totalBytes
-        });
-      };
-      tx.onerror = () => resolve({ projectCount: 0, clipCount: 0, blobCount: 0, totalBytes: 0 });
     });
   },
 
@@ -731,40 +681,208 @@ const StudioDB = {
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => reject(tx.error);
     });
+  },
+
+  async getSettings() {
+    const defaults = {
+      defaultResolution: '720p',
+      defaultDuration: 'context',
+      defaultQuantity: 5,
+      geminiModel: DEFAULT_GEMINI_MODEL,
+      renderSpeedMode: 'realtime'
+    };
+    try {
+      const db = await openStudioDB();
+      return await new Promise((resolve) => {
+        const tx = db.transaction(['settings'], 'readonly');
+        const req = tx.objectStore('settings').get('studio_defaults');
+        req.onsuccess = () => {
+          const saved = req.result?.value || {};
+          const merged = { ...defaults, ...saved };
+          if (!merged.geminiModel || merged.geminiModel === 'gemini-2.5-flash') {
+            merged.geminiModel = DEFAULT_GEMINI_MODEL;
+          }
+          resolve(merged);
+        };
+        req.onerror = () => resolve(defaults);
+      });
+    } catch {
+      return defaults;
+    }
+  },
+
+  async saveSettings(settings) {
+    const db = await openStudioDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(['settings'], 'readwrite');
+      tx.objectStore('settings').put({ id: 'studio_defaults', value: settings });
+      tx.oncomplete = () => resolve(settings);
+      tx.onerror = () => reject(tx.error);
+    });
+  },
+
+  async getStorageStats() {
+    try {
+      const db = await openStudioDB();
+      return await new Promise((resolve) => {
+        const tx = db.transaction(['projects', 'clips', 'blobs'], 'readonly');
+        const projCountReq = tx.objectStore('projects').count();
+        const clipCountReq = tx.objectStore('clips').count();
+        const blobsReq = tx.objectStore('blobs').getAll();
+        tx.oncomplete = () => {
+          const blobs = blobsReq.result || [];
+          const totalBytes = blobs.reduce(
+            (sum, b) => sum + (b.size || b.buffer?.byteLength || b.blob?.size || 0),
+            0
+          );
+          resolve({
+            projectCount: projCountReq.result || 0,
+            clipCount: clipCountReq.result || 0,
+            totalBytes
+          });
+        };
+        tx.onerror = () => resolve({ projectCount: 0, clipCount: 0, totalBytes: 0 });
+      });
+    } catch {
+      return { projectCount: 0, clipCount: 0, totalBytes: 0 };
+    }
   }
 };
 
-/**
- * ============================================================================
- * GOOGLE GEMINI AI SERVICE (MULTIMODAL VIDEO + KEYFRAMES, STRUCTURED SCHEMAS)
- * ============================================================================
- */
-
-async function fileToBase64(file) {
-  const buffer = await file.arrayBuffer();
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Failed to encode video file for AI analysis.'));
+    reader.readAsDataURL(file);
+  });
 }
 
-async function fetchGeminiWithBackoff(apiKey, model, payload, maxRetries = 3, timeoutMs = 60000) {
+function isUsableGeminiModelId(id) {
+  if (!id) return false;
+  const lower = id.toLowerCase();
+  if (lower === 'gemini-2.5-flash') return false;
+  if (lower.includes('gemini-1.0') || lower.includes('gemini-1.5')) return false;
+  if (
+    lower.includes('gemma') ||
+    lower.includes('embedding') ||
+    lower.includes('aqa') ||
+    lower.includes('imagen') ||
+    lower.includes('veo') ||
+    lower.includes('tts') ||
+    lower.includes('robotics') ||
+    lower.includes('computer-use') ||
+    lower.includes('deep-research')
+  ) {
+    return false;
+  }
+  return lower.includes('gemini');
+}
+
+function sortDiscoveredModels(ids) {
+  const rankModel = (id) => {
+    const l = id.toLowerCase();
+    if (l === 'gemini-3.8-flash') return 1;
+    if (l === 'gemini-3-flash-preview') return 2;
+    if (l === 'gemini-flash-latest') return 3;
+    if (l.includes('3.8') && l.includes('flash')) return 4;
+    if (l.includes('3') && l.includes('flash')) return 5;
+    if (l === 'gemini-2.0-flash' || l === 'gemini-2.0-flash-001') return 6;
+    if (l.includes('flash')) return 7;
+    if (l.includes('pro')) return 8;
+    return 9;
+  };
+  return [...ids].sort((a, b) => rankModel(a) - rankModel(b));
+}
+
+async function discoverAvailableGeminiModels(apiKey, forceRefresh = false) {
+  const trimmedKey = (apiKey || '').trim();
+  if (!trimmedKey) return [];
+  if (!forceRefresh && DISCOVERED_MODELS_CACHE.has(trimmedKey)) {
+    return DISCOVERED_MODELS_CACHE.get(trimmedKey);
+  }
+
+  const modelsEndpoint = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(trimmedKey)}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+
+  try {
+    const res = await fetch(modelsEndpoint, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      const msg = (errBody?.error?.message || '').replace(/key=[^&\s]+/gi, 'key=[REDACTED]');
+      if (res.status === 400 || res.status === 401 || res.status === 403) {
+        const authErr = new Error(msg || 'API key tidak valid atau tidak memiliki izin akses Gemini API.');
+        authErr.isAuthError = true;
+        throw authErr;
+      }
+      return [];
+    }
+    const data = await res.json().catch(() => ({}));
+    const rawIds = Array.isArray(data.models)
+      ? data.models
+          .filter(
+            (m) =>
+              Array.isArray(m.supportedGenerationMethods) &&
+              m.supportedGenerationMethods.includes('generateContent')
+          )
+          .map((m) => (m.name || '').replace(/^models\//, ''))
+          .filter(isUsableGeminiModelId)
+      : [];
+
+    const sorted = sortDiscoveredModels(Array.from(new Set(rawIds)));
+    if (sorted.length > 0) {
+      DISCOVERED_MODELS_CACHE.set(trimmedKey, sorted);
+    }
+    return sorted;
+  } catch (err) {
+    clearTimeout(timer);
+    if (err.isAuthError) throw err;
+    return [];
+  }
+}
+
+function buildCandidateModelChain(preferredModel, discoveredModels = []) {
+  const primary = (preferredModel || LAST_HEALTHY_GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim();
+  const list = [
+    primary,
+    LAST_HEALTHY_GEMINI_MODEL,
+    ...FALLBACK_GEMINI_MODELS,
+    ...discoveredModels
+  ];
+  return Array.from(new Set(list.filter(isUsableGeminiModelId)));
+}
+
+async function fetchGeminiWithBackoff(
+  apiKey,
+  model,
+  payload,
+  maxRetries = 2,
+  timeoutMs = 60000,
+  onStatus = null
+) {
   if (!apiKey || !apiKey.trim()) {
     throw new Error('Gemini API key is required.');
   }
-  const primaryModel = (model || DEFAULT_GEMINI_MODEL).trim();
-  const modelsToTry =
-    primaryModel !== 'gemini-2.5-flash' ? [primaryModel, 'gemini-2.5-flash'] : [primaryModel];
-
+  const discovered = await discoverAvailableGeminiModels(apiKey).catch((err) => {
+    if (err.isAuthError) throw err;
+    return [];
+  });
+  const modelsToTry = buildCandidateModelChain(model, discovered);
   let lastError = null;
 
-  for (const currentModel of modelsToTry) {
+  for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
+    const currentModel = modelsToTry[mIdx];
+    const nextModel = modelsToTry[mIdx + 1] || null;
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(currentModel)}:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
+    const perModelRetries = Math.min(maxRetries, 1);
 
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    for (let attempt = 0; attempt <= perModelRetries; attempt++) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
@@ -780,30 +898,70 @@ async function fetchGeminiWithBackoff(apiKey, model, payload, maxRetries = 3, ti
           const errBody = await response.json().catch(() => ({}));
           const status = response.status;
           const rawApiMsg = (errBody?.error?.message || '').replace(/key=[^&\s]+/gi, 'key=[REDACTED]');
+          const lowerMsg = rawApiMsg.toLowerCase();
 
-          if (status === 400 || status === 401 || status === 403) {
+          const isKeyInvalid =
+            status === 401 ||
+            status === 403 ||
+            lowerMsg.includes('api key not valid') ||
+            lowerMsg.includes('api_key_invalid') ||
+            lowerMsg.includes('permission denied');
+
+          if (isKeyInvalid) {
             const authErr = new Error(rawApiMsg || 'Invalid or unauthorized Gemini API key.');
             authErr.isAuthError = true;
             throw authErr;
           }
 
+          const isHighDemandOrTransient =
+            status === 503 ||
+            status === 502 ||
+            status === 504 ||
+            status === 500 ||
+            lowerMsg.includes('high demand') ||
+            lowerMsg.includes('overloaded') ||
+            lowerMsg.includes('temporarily unavailable') ||
+            lowerMsg.includes('try again later');
+
+          const isModelUnavailable =
+            status === 404 ||
+            lowerMsg.includes('no longer available') ||
+            lowerMsg.includes('not found') ||
+            lowerMsg.includes('not supported');
+
+          if (isModelUnavailable) {
+            const modelErr = new Error(rawApiMsg || `Model ${currentModel} is unavailable.`);
+            modelErr.tryNextModel = true;
+            throw modelErr;
+          }
+
           if (status === 429) {
-            if (attempt < maxRetries) {
-              const delay = Math.pow(2, attempt) * 2200;
-              await new Promise((r) => setTimeout(r, delay));
+            if (!nextModel && attempt < perModelRetries) {
+              await new Promise((r) => setTimeout(r, 2500));
               continue;
             }
             const rateErr = new Error(
-              `Kuota / Rate Limit Gemini API tercapai (HTTP 429). API key kamu valid, tunggu 30–60 detik lalu coba lagi.${rawApiMsg ? ` Detail: ${rawApiMsg}` : ''}`
+              `Kuota / Rate Limit Gemini API tercapai (HTTP 429). Tunggu 30–60 detik lalu coba lagi.${rawApiMsg ? ` Detail: ${rawApiMsg}` : ''}`
             );
             rateErr.isRateLimit = true;
+            rateErr.tryNextModel = true;
             throw rateErr;
           }
 
-          if (status >= 500 && attempt < maxRetries) {
-            const delay = Math.pow(2, attempt) * 1500;
-            await new Promise((r) => setTimeout(r, delay));
-            continue;
+          if (isHighDemandOrTransient) {
+            if (attempt < perModelRetries) {
+              if (onStatus) {
+                onStatus(`Server ${currentModel} sedang padat, mencoba ulang cepat...`);
+              }
+              await new Promise((r) => setTimeout(r, 1500));
+              continue;
+            }
+            const overloadErr = new Error(
+              rawApiMsg ||
+                'Server Google Gemini sedang mengalami lonjakan permintaan tinggi (high demand). Silakan coba lagi sebentar lagi.'
+            );
+            overloadErr.tryNextModel = true;
+            throw overloadErr;
           }
 
           throw new Error(rawApiMsg || `Gemini API request failed (HTTP ${status}).`);
@@ -812,29 +970,42 @@ async function fetchGeminiWithBackoff(apiKey, model, payload, maxRetries = 3, ti
         const json = await response.json();
         const text = json?.candidates?.[0]?.content?.parts?.[0]?.text;
         if (!text) {
-          throw new Error('Gemini API returned an empty or blocked response.');
+          const emptyErr = new Error('Gemini API returned an empty or blocked response.');
+          emptyErr.tryNextModel = Boolean(nextModel);
+          throw emptyErr;
         }
+        LAST_HEALTHY_GEMINI_MODEL = currentModel;
         return text;
       } catch (err) {
         clearTimeout(timer);
         if (err.isAuthError) {
           throw err;
         }
+        if (err.tryNextModel) {
+          lastError = err;
+          if (nextModel && onStatus) {
+            onStatus(`Model ${currentModel} sedang sibuk, beralih otomatis ke ${nextModel}...`);
+          }
+          break;
+        }
         if (err.name === 'AbortError') {
           lastError = new Error('AI request timed out. Please retry.');
-        } else {
-          lastError = err;
+          lastError.tryNextModel = Boolean(nextModel);
+          if (nextModel && onStatus) {
+            onStatus(`Model ${currentModel} timeout, beralih otomatis ke ${nextModel}...`);
+          }
+          break;
         }
-        if (attempt < maxRetries && !err.isRateLimit) {
-          await new Promise((r) => setTimeout(r, Math.pow(2, attempt) * 1500));
+        lastError = err;
+        if (attempt < perModelRetries) {
+          await new Promise((r) => setTimeout(r, 1500));
           continue;
         }
         break;
       }
     }
 
-    // Only try fallback model if the primary model hit a 429 quota/rate limit
-    if (!lastError?.isRateLimit) {
+    if (!lastError?.tryNextModel) {
       break;
     }
   }
@@ -845,7 +1016,7 @@ async function fetchGeminiWithBackoff(apiKey, model, payload, maxRetries = 3, ti
 const GeminiService = {
   getThinkingConfig(model, budget) {
     const m = (model || '').toLowerCase();
-    if (m.includes('gemini-3') || m.includes('gemini-2.5')) {
+    if (budget > 0 && m.includes('gemini-3-flash-preview')) {
       return { thinkingConfig: { thinkingBudget: budget } };
     }
     return {};
@@ -857,45 +1028,30 @@ const GeminiService = {
       throw new Error('Gemini API key is required.');
     }
 
-    // Step 1: Authenticate key directly via Models endpoint (uses 0 generateContent quota)
-    const modelsEndpoint = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(trimmedKey)}`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
-    let availableModels = [];
-
+    let availableModelIds = [];
     try {
-      const res = await fetch(modelsEndpoint, { signal: controller.signal });
-      clearTimeout(timer);
-      if (!res.ok) {
-        const errBody = await res.json().catch(() => ({}));
-        const msg = (errBody?.error?.message || '').replace(/key=[^&\s]+/gi, 'key=[REDACTED]');
-        if (res.status === 400 || res.status === 401 || res.status === 403) {
-          throw new Error(msg || 'API key tidak valid atau tidak memiliki izin akses Gemini API.');
-        }
-        throw new Error(msg || `Gagal memverifikasi API key (HTTP ${res.status}).`);
-      }
-      const data = await res.json().catch(() => ({}));
-      availableModels = Array.isArray(data.models) ? data.models.map((m) => m.name || '') : [];
+      availableModelIds = await discoverAvailableGeminiModels(trimmedKey, true);
     } catch (err) {
-      clearTimeout(timer);
       if (err.name === 'AbortError') {
         throw new Error('Koneksi ke server Google Gemini timeout. Periksa jaringan internet kamu.');
       }
       throw err;
     }
 
-    // Step 2: Check generation readiness & auto-fallback if primary model hits 429 quota
+    const candidates = buildCandidateModelChain(model, availableModelIds);
     const preferred = (model || DEFAULT_GEMINI_MODEL).trim();
-    const candidates = preferred !== 'gemini-2.5-flash' ? [preferred, 'gemini-2.5-flash'] : [preferred];
+
+    let sawRateLimit = false;
+    let sawHighDemand = false;
+    let lastModelError = '';
 
     for (const candidate of candidates) {
       try {
         const payload = {
           contents: [{ parts: [{ text: 'OK' }] }],
           generationConfig: {
-            maxOutputTokens: 4,
-            temperature: 0,
-            ...this.getThinkingConfig(candidate, 0)
+            maxOutputTokens: 8,
+            temperature: 0
           }
         };
         const ep = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidate)}:generateContent?key=${encodeURIComponent(trimmedKey)}`;
@@ -905,6 +1061,7 @@ const GeminiService = {
           body: JSON.stringify(payload)
         });
         if (testRes.ok) {
+          LAST_HEALTHY_GEMINI_MODEL = candidate;
           return {
             valid: true,
             activeModel: candidate,
@@ -912,44 +1069,49 @@ const GeminiService = {
             rateLimited: false
           };
         }
-        if (testRes.status === 400 || testRes.status === 401 || testRes.status === 403) {
-          const errBody = await testRes.json().catch(() => ({}));
-          const msg = (errBody?.error?.message || '').replace(/key=[^&\s]+/gi, 'key=[REDACTED]');
+        const errBody = await testRes.json().catch(() => ({}));
+        const msg = (errBody?.error?.message || '').replace(/key=[^&\s]+/gi, 'key=[REDACTED]');
+        const lower = msg.toLowerCase();
+
+        if (
+          testRes.status === 401 ||
+          testRes.status === 403 ||
+          lower.includes('api key not valid') ||
+          lower.includes('api_key_invalid')
+        ) {
           throw new Error(msg || 'API key tidak valid.');
         }
+
+        if (testRes.status === 429) {
+          sawRateLimit = true;
+        } else if (testRes.status === 503 || lower.includes('high demand')) {
+          sawHighDemand = true;
+        } else {
+          lastModelError = msg;
+        }
       } catch (err) {
-        if (err.message && err.message.toLowerCase().includes('api key')) {
+        if (err.message && (err.message.toLowerCase().includes('api key') || err.message.toLowerCase().includes('tidak valid'))) {
           throw err;
         }
       }
     }
 
-    // Key is authenticated via /v1beta/models, but generateContent quota is temporarily rate-limited (429)
-    const fallbackFromList = availableModels.some((n) => n.includes('gemini-2.5-flash'))
-      ? 'gemini-2.5-flash'
-      : preferred;
+    const bestAvailable =
+      candidates.find((c) => availableModelIds.includes(c)) ||
+      availableModelIds[0] ||
+      DEFAULT_GEMINI_MODEL;
+
     return {
       valid: true,
-      activeModel: fallbackFromList,
-      switched: false,
-      rateLimited: true
+      activeModel: bestAvailable,
+      switched: bestAvailable !== preferred,
+      rateLimited: sawRateLimit,
+      highDemand: sawHighDemand,
+      note: lastModelError
     };
   },
 
-  async validateApiKey(apiKey, model = DEFAULT_GEMINI_MODEL) {
-    const payload = {
-      contents: [{ parts: [{ text: 'Respond with OK.' }] }],
-      generationConfig: {
-        maxOutputTokens: 8,
-        temperature: 0,
-        ...this.getThinkingConfig(model, 0)
-      }
-    };
-    await fetchGeminiWithBackoff(apiKey, model, payload, 1, 20000);
-    return true;
-  },
-
-  async summarizeCampaignBrief(apiKey, model, briefText, pdfBase64 = null) {
+  async summarizeCampaignBrief(apiKey, model, briefText, pdfBase64 = null, onStatus = null) {
     const parts = [];
     if (pdfBase64) {
       parts.push({
@@ -1008,8 +1170,7 @@ ${briefText || '(See attached PDF document)'}`
         }
       }
     };
-
-    const raw = await fetchGeminiWithBackoff(apiKey, model, payload, 2, 90000);
+    const raw = await fetchGeminiWithBackoff(apiKey, model, payload, 2, 90000, onStatus);
     return JSON.parse(raw);
   },
 
@@ -1026,13 +1187,14 @@ ${briefText || '(See attached PDF document)'}`
     pdfBase64,
     targetDuration,
     requestedQuantity,
-    transcriptOrNotes
+    transcriptOrNotes,
+    onStatus
   }) {
     const desiredCount = requestedQuantity === 'max' ? 12 : Number(requestedQuantity) || 5;
     const isContextDuration = targetDuration === 'context';
     const parts = [];
 
-    if (pdfBase64) {
+    if (pdfBase64 && !briefRules) {
       parts.push({
         inlineData: {
           mimeType: 'application/pdf',
@@ -1221,7 +1383,7 @@ MANDATORY OUTPUT RULES FOR EVERY CLIP:
       }
     };
 
-    const raw = await fetchGeminiWithBackoff(apiKey, model, payload, 2, 150000);
+    const raw = await fetchGeminiWithBackoff(apiKey, model, payload, 2, 150000, onStatus);
     return JSON.parse(raw);
   },
 
@@ -1320,7 +1482,6 @@ Avoid repeating previous options.`
 function clampScore(val) {
   const n = Number(val);
   if (!Number.isFinite(n)) return 80;
-  // Normalize 1-10 scale if Gemini ever outputs single-digit scores
   const normalized = n > 0 && n <= 10 ? n * 10 : n;
   return Math.max(0, Math.min(100, Math.round(normalized)));
 }
@@ -1357,7 +1518,6 @@ function validateAndRankMoments(rawMoments, videoDuration, targetDuration, reque
     }
     if (end - start < 4) continue;
 
-    // Only reject if two moments overlap by more than 55% of the shorter clip
     const hasHeavyOverlap = cleaned.some((existing) => {
       const overlapStart = Math.max(existing.startTime, start);
       const overlapEnd = Math.min(existing.endTime, end);
@@ -1483,8 +1643,13 @@ function inspectVideoFile(file) {
     video.playsInline = true;
 
     const cleanup = () => {
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+        video.remove();
+      } catch {}
       URL.revokeObjectURL(url);
-      video.remove();
     };
 
     video.onloadedmetadata = () => {
@@ -1555,7 +1720,6 @@ async function extractTimelineKeyframes(file, duration, desiredFrameCount = 24) 
 
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
-    // Burn exact timecode badge onto analysis frame so Gemini reads exact timestamps & subtitles clearly
     ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
     ctx.fillRect(8, 8, 154, 24);
     ctx.fillStyle = '#38bdf8';
@@ -1569,12 +1733,16 @@ async function extractTimelineKeyframes(file, duration, desiredFrameCount = 24) 
     });
   }
 
+  try {
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    video.remove();
+  } catch {}
   URL.revokeObjectURL(url);
-  video.remove();
   return keyframes;
 }
 
-// Creates or resizes an isolated offscreen canvas for fast background blur without cross-tainting
 function prepareIsolatedBlurCanvas(w, h, targetCanvas = null) {
   if (typeof document === 'undefined') return null;
   const c = targetCanvas || document.createElement('canvas');
@@ -1585,11 +1753,6 @@ function prepareIsolatedBlurCanvas(w, h, targetCanvas = null) {
   return c;
 }
 
-/**
- * Patches MP4 (moov/mvhd/tkhd/mdhd/mehd) and WebM (EBML Info Duration) container metadata
- * so mobile galleries and video players display the true clip duration instead of 00:01
- * and seek smoothly without frame drops.
- */
 function readFourCC(view, offset) {
   return String.fromCharCode(
     view.getUint8(offset),
@@ -1620,7 +1783,6 @@ function patchMp4DurationBuffer(arrayBuffer, durationMs) {
 
     if (boxType === 'moov') {
       const moovEnd = offset + boxSize;
-      // Pass 1: find mvhd timescale
       let scan = offset + headerSize;
       while (scan + 8 <= moovEnd) {
         const cSize = view.getUint32(scan);
@@ -1637,7 +1799,6 @@ function patchMp4DurationBuffer(arrayBuffer, durationMs) {
         scan += cSize;
       }
 
-      // Pass 2: patch mvhd, mvex/mehd, and trak (tkhd + mdia/mdhd)
       let child = offset + headerSize;
       while (child + 8 <= moovEnd) {
         const cSize = view.getUint32(child);
@@ -1754,14 +1915,12 @@ function patchWebmDurationBuffer(arrayBuffer, durationMs) {
   const scanLimit = Math.min(bytes.length, 65536);
   let pos = 0;
 
-  // Skip EBML Header (0x1A45DFA3)
   const hdrId = readEbmlVint(bytes, pos, true);
   if (!hdrId || hdrId.value !== 0x1a45dfa3) return arrayBuffer;
   const hdrSize = readEbmlVint(bytes, pos + hdrId.length, false);
   if (!hdrSize) return arrayBuffer;
   pos += hdrId.length + hdrSize.length + hdrSize.value;
 
-  // Segment (0x18538067)
   const segId = readEbmlVint(bytes, pos, true);
   if (!segId || segId.value !== 0x18538067) return arrayBuffer;
   const segSizePos = pos + segId.length;
@@ -1809,7 +1968,6 @@ function patchWebmDurationBuffer(arrayBuffer, durationMs) {
         return arrayBuffer;
       }
 
-      // Insert 11-byte Duration element (0x4489, size 0x88, float64) into Info
       const insertLen = 11;
       const out = new Uint8Array(bytes.length + insertLen);
       out.set(bytes.subarray(0, nextPos), 0);
@@ -1847,13 +2005,6 @@ async function patchVideoContainerDuration(blob, durationMs) {
   }
 }
 
-/**
- * Draws a single frame in the 9:16 composition:
- * - Full-bleed blurred background rendered via a fast low-res offscreen buffer so mobile
- *   devices sustain a locked 30fps with zero frame drop.
- * - Unblurred foreground OVERLAY whose actual bounding box (overlayW × overlayH)
- *   grows larger or shrinks with Zoom (30%..320%) and moves with Sumbu X / Sumbu Y.
- */
 function drawAtmosphericCinematicFrame(
   ctx,
   mediaSource,
@@ -1887,7 +2038,6 @@ function drawAtmosphericCinematicFrame(
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
 
-  // 1. Background layer: fast offscreen blurred buffer upscaled smoothly to full 9:16 canvas
   ctx.fillStyle = '#07222b';
   ctx.fillRect(0, 0, W, H);
 
@@ -1918,7 +2068,6 @@ function drawAtmosphericCinematicFrame(
     }
   }
 
-  // 2. Calculate base overlay box at 100% zoom, then scale BOTH width & height by zoomFactor
   let baseW, baseH;
   if (srcAspect >= 1.0) {
     baseW = W;
@@ -1935,7 +2084,6 @@ function drawAtmosphericCinematicFrame(
   const overlayX = Math.round((W - overlayW) / 2 + panX);
   const overlayY = Math.round((H - overlayH) / 2 + panY);
 
-  // 3. Sharp, unblurred foreground OVERLAY (expands & shrinks cleanly with Zoom + Sumbu X / Sumbu Y)
   if (mediaSource) {
     ctx.save();
     ctx.filter = 'contrast(1.04) saturate(1.05) brightness(1.01)';
@@ -1943,7 +2091,6 @@ function drawAtmosphericCinematicFrame(
     ctx.restore();
   }
 
-  // 4. Interactive overlay bounding guide (shown only in the live style preview editor)
   if (showOverlayGuide) {
     ctx.save();
     const gx = Math.max(1, overlayX);
@@ -1958,25 +2105,24 @@ function drawAtmosphericCinematicFrame(
     const handleLen = 10;
     ctx.strokeStyle = '#22d3ee';
     ctx.lineWidth = 2.5;
-    // Top-left
     ctx.beginPath();
     ctx.moveTo(gx, gy + handleLen);
     ctx.lineTo(gx, gy);
     ctx.lineTo(gx + handleLen, gy);
     ctx.stroke();
-    // Top-right
+
     ctx.beginPath();
     ctx.moveTo(gx + gw - handleLen, gy);
     ctx.lineTo(gx + gw, gy);
     ctx.lineTo(gx + gw, gy + handleLen);
     ctx.stroke();
-    // Bottom-left
+
     ctx.beginPath();
     ctx.moveTo(gx, gy + gh - handleLen);
     ctx.lineTo(gx, gy + gh);
     ctx.lineTo(gx + handleLen, gy + gh);
     ctx.stroke();
-    // Bottom-right
+
     ctx.beginPath();
     ctx.moveTo(gx + gw - handleLen, gy + gh);
     ctx.lineTo(gx + gw, gy + gh);
@@ -1987,13 +2133,13 @@ function drawAtmosphericCinematicFrame(
   }
 }
 
-async function renderAtmosphericCinematicClip({
+async function executeRenderPassWithMime({
   file,
   startTime,
   endTime,
   resolutionKey = '720p',
-  speedMode = 'realtime',
   transform = DEFAULT_EDIT_TRANSFORM,
+  preferredMimes,
   onFrameProgress
 }) {
   const res = RESOLUTIONS[resolutionKey] || RESOLUTIONS['720p'];
@@ -2002,14 +2148,52 @@ async function renderAtmosphericCinematicClip({
 
   const url = URL.createObjectURL(file);
   const video = document.createElement('video');
-  video.src = url;
   video.playsInline = true;
+  video.setAttribute('playsinline', '');
+  video.setAttribute('webkit-playsinline', '');
   video.preload = 'auto';
+  video.src = url;
 
-  await new Promise((resolve, reject) => {
-    video.onloadeddata = resolve;
-    video.onerror = () => reject(new Error('Failed to load video stream for clip rendering.'));
-  });
+  const releaseVideoDecoder = () => {
+    try {
+      video.pause();
+      video.onloadeddata = null;
+      video.onerror = null;
+      video.removeAttribute('src');
+      video.load();
+      video.remove();
+    } catch {}
+    try {
+      URL.revokeObjectURL(url);
+    } catch {}
+  };
+
+  try {
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('Timed out waiting for video decoder to initialize.'));
+      }, 12000);
+
+      video.onloadeddata = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      video.onerror = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error('Failed to load video stream for clip rendering.'));
+      };
+    });
+  } catch (err) {
+    releaseVideoDecoder();
+    throw err;
+  }
 
   const safeStart = Math.max(0, Math.min(startTime, Math.max(0, video.duration - 1)));
   const safeEnd = Math.max(safeStart + 1, Math.min(endTime, video.duration));
@@ -2024,7 +2208,7 @@ async function renderAtmosphericCinematicClip({
     };
     video.addEventListener('seeked', done);
     video.currentTime = safeStart;
-    setTimeout(done, 1200);
+    setTimeout(done, 2000);
   });
 
   const canvas = document.createElement('canvas');
@@ -2034,7 +2218,6 @@ async function renderAtmosphericCinematicClip({
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
 
-  // Dedicated untainted blur buffer strictly scoped to this video export
   const renderBlurCanvas = document.createElement('canvas');
 
   drawAtmosphericCinematicFrame(ctx, video, W, H, transform, {
@@ -2050,8 +2233,7 @@ async function renderAtmosphericCinematicClip({
 
   const TARGET_FPS = 30;
   const FRAME_INTERVAL_MS = 1000 / TARGET_FPS;
-  const supportsManualFrame = typeof HTMLCanvasElement !== 'undefined';
-  const canvasStream = supportsManualFrame ? canvas.captureStream(0) : canvas.captureStream(TARGET_FPS);
+  const canvasStream = canvas.captureStream(TARGET_FPS);
   const canvasVideoTrack = canvasStream.getVideoTracks()[0] || null;
 
   let combinedStream = canvasStream;
@@ -2062,92 +2244,116 @@ async function renderAtmosphericCinematicClip({
     if (AudioContextClass) {
       audioCtx = new AudioContextClass();
       if (audioCtx.state === 'suspended') {
-        await audioCtx.resume().catch(() => {});
+        await Promise.race([
+          audioCtx.resume().catch(() => {}),
+          new Promise((r) => setTimeout(r, 800))
+        ]);
       }
-      const sourceNode = audioCtx.createMediaElementSource(video);
-      const destNode = audioCtx.createMediaStreamDestination();
-      const muteGain = audioCtx.createGain();
-      muteGain.gain.value = 0;
-      sourceNode.connect(destNode);
-      sourceNode.connect(muteGain);
-      muteGain.connect(audioCtx.destination);
-      const audioTracks = destNode.stream.getAudioTracks();
-      if (audioTracks.length > 0 && audioCtx.state === 'running') {
-        combinedStream = new MediaStream([...canvasStream.getVideoTracks(), ...audioTracks]);
+      if (audioCtx.state === 'running') {
+        const sourceNode = audioCtx.createMediaElementSource(video);
+        const destNode = audioCtx.createMediaStreamDestination();
+        const muteGain = audioCtx.createGain();
+        muteGain.gain.value = 0;
+        sourceNode.connect(destNode);
+        sourceNode.connect(muteGain);
+        muteGain.connect(audioCtx.destination);
+        const audioTracks = destNode.stream.getAudioTracks();
+        if (audioTracks.length > 0) {
+          combinedStream = new MediaStream([...canvasStream.getVideoTracks(), ...audioTracks]);
+        }
       }
     }
   } catch {
     combinedStream = canvasStream;
   }
 
-  const preferredMimes = [
-    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-    'video/mp4;codecs=avc1',
-    'video/mp4',
-    'video/webm;codecs=vp9,opus',
-    'video/webm;codecs=vp8,opus',
-    'video/webm'
-  ];
   const supportedMime =
     preferredMimes.find((m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)) || '';
 
   const chunks = [];
-  const recorder = supportedMime
-    ? new MediaRecorder(combinedStream, {
-        mimeType: supportedMime,
-        videoBitsPerSecond: resolutionKey === '1080p' ? 12000000 : 7500000
-      })
-    : new MediaRecorder(combinedStream);
+  let recorder;
+  try {
+    recorder = supportedMime
+      ? new MediaRecorder(combinedStream, {
+          mimeType: supportedMime,
+          videoBitsPerSecond: resolutionKey === '1080p' ? 12000000 : 7500000
+        })
+      : new MediaRecorder(combinedStream);
+  } catch (err) {
+    combinedStream.getTracks().forEach((t) => {
+      try {
+        t.stop();
+      } catch {}
+    });
+    canvasStream.getTracks().forEach((t) => {
+      try {
+        t.stop();
+      } catch {}
+    });
+    if (audioCtx) audioCtx.close().catch(() => {});
+    releaseVideoDecoder();
+    throw err;
+  }
 
   recorder.ondataavailable = (e) => {
     if (e.data && e.data.size > 0) chunks.push(e.data);
   };
 
   const clipSpan = Math.max(1, safeEnd - safeStart);
-  // Keep 1.0x playbackRate during encoding so decoder & 30fps clock stay locked with zero frame drop
   video.playbackRate = 1.0;
 
   return new Promise((resolve, reject) => {
     let frameTimerId = null;
+    let stopWatchdogId = null;
     let finished = false;
+    let settledPromise = false;
     let lastRecordedTime = safeStart;
+    let lastAdvanceWall = performance.now();
+    let stallNudges = 0;
+    const renderStartWall = performance.now();
+    const maxWallDurationMs = Math.max(18000, clipSpan * 2500 + 12000);
 
     const cleanup = () => {
       if (frameTimerId) clearInterval(frameTimerId);
-      URL.revokeObjectURL(url);
-      if (audioCtx) audioCtx.close().catch(() => {});
-      video.remove();
-    };
-
-    const finishRender = () => {
-      if (finished) return;
-      finished = true;
-      if (frameTimerId) clearInterval(frameTimerId);
-      lastRecordedTime = Math.min(safeEnd, Math.max(safeStart + 1, video.currentTime || safeEnd));
-      video.pause();
-      if (recorder.state !== 'inactive') {
+      if (stopWatchdogId) clearTimeout(stopWatchdogId);
+      combinedStream.getTracks().forEach((t) => {
         try {
-          recorder.requestData();
+          t.stop();
         } catch {}
-        recorder.stop();
-      }
+      });
+      canvasStream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {}
+      });
+      if (audioCtx) audioCtx.close().catch(() => {});
+      releaseVideoDecoder();
     };
 
-    recorder.onstop = async () => {
+    const resolveOnce = (val) => {
+      if (settledPromise) return;
+      settledPromise = true;
+      cleanup();
+      resolve(val);
+    };
+
+    const rejectOnce = (err) => {
+      if (settledPromise) return;
+      settledPromise = true;
+      cleanup();
+      reject(err);
+    };
+
+    const finalizeBlob = async () => {
       const mime = recorder.mimeType || supportedMime || 'video/mp4';
       const rawBlob = new Blob(chunks, { type: mime });
-      cleanup();
       if (!rawBlob || rawBlob.size === 0) {
-        reject(
-          new Error(
-            'Rendered video buffer was empty. Please try again with the browser tab kept active.'
-          )
-        );
+        rejectOnce(new Error('Rendered video buffer was empty on this encoder.'));
         return;
       }
       const actualDurationMs = Math.max(1000, Math.round((lastRecordedTime - safeStart) * 1000));
       const patchedBlob = await patchVideoContainerDuration(rawBlob, actualDurationMs);
-      resolve({
+      resolveOnce({
         blob: patchedBlob,
         thumbnailDataUrl,
         mimeType: mime,
@@ -2156,14 +2362,46 @@ async function renderAtmosphericCinematicClip({
       });
     };
 
+    const finishRender = () => {
+      if (finished) return;
+      finished = true;
+      if (frameTimerId) clearInterval(frameTimerId);
+      lastRecordedTime = Math.min(safeEnd, Math.max(safeStart + 1, video.currentTime || safeEnd));
+      try {
+        video.pause();
+      } catch {}
+
+      if (recorder.state !== 'inactive') {
+        try {
+          recorder.requestData();
+        } catch {}
+        try {
+          recorder.stop();
+        } catch {
+          finalizeBlob();
+          return;
+        }
+        stopWatchdogId = setTimeout(() => {
+          finalizeBlob();
+        }, 4500);
+      } else {
+        finalizeBlob();
+      }
+    };
+
+    recorder.onstop = () => {
+      finalizeBlob();
+    };
+
     recorder.onerror = (err) => {
       finished = true;
-      cleanup();
-      reject(new Error(err?.error?.message || 'Video encoding error during clip render.'));
+      rejectOnce(new Error(err?.error?.message || 'Video encoding error during clip render.'));
     };
 
     const renderSteadyFrame = () => {
       if (finished) return;
+      const now = performance.now();
+
       if (video.readyState >= 2) {
         drawAtmosphericCinematicFrame(ctx, video, W, H, transform, {
           showOverlayGuide: false,
@@ -2177,34 +2415,108 @@ async function renderAtmosphericCinematicClip({
       }
 
       const cur = video.currentTime;
-      if (cur > lastRecordedTime) lastRecordedTime = cur;
+      if (cur > lastRecordedTime + 0.01) {
+        lastRecordedTime = cur;
+        lastAdvanceWall = now;
+      } else if (now - lastAdvanceWall > 3500 && stallNudges < 4) {
+        stallNudges += 1;
+        lastAdvanceWall = now;
+        try {
+          video.currentTime = Math.min(safeEnd, cur + 0.15);
+          video.play().catch(() => {});
+        } catch {}
+      }
+
       const pct = Math.min(100, Math.max(0, ((cur - safeStart) / clipSpan) * 100));
       if (onFrameProgress) onFrameProgress(pct);
 
-      if (cur >= safeEnd || video.ended) {
+      if (cur >= safeEnd || video.ended || now - renderStartWall > maxWallDurationMs) {
         finishRender();
       }
     };
 
+    const startPlayback = async () => {
+      try {
+        await Promise.race([
+          video.play(),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('PLAY_TIMEOUT')), 7000))
+        ]);
+      } catch {
+        video.muted = true;
+        await Promise.race([
+          video.play(),
+          new Promise((_, rej) =>
+            setTimeout(() => rej(new Error('Playback blocked or decoder stalled during render.')), 7000)
+          )
+        ]);
+      }
+    };
+
     recorder.start(500);
-    video
-      .play()
+    startPlayback()
       .then(() => {
+        if (finished) return;
+        lastAdvanceWall = performance.now();
         renderSteadyFrame();
         frameTimerId = setInterval(renderSteadyFrame, FRAME_INTERVAL_MS);
       })
       .catch((err) => {
         finished = true;
-        cleanup();
-        reject(new Error(`Playback blocked during render: ${err.message}`));
+        rejectOnce(new Error(err?.message || 'Playback blocked during render.'));
       });
   });
 }
 
-/**
- * Generates a real 32-second multi-scene 16:9 sample video file in-browser
- * so users can test full end-to-end AI analysis + 9:16 rendering immediately.
- */
+async function renderAtmosphericCinematicClip({
+  file,
+  startTime,
+  endTime,
+  resolutionKey = '720p',
+  speedMode = 'realtime',
+  transform = DEFAULT_EDIT_TRANSFORM,
+  onFrameProgress
+}) {
+  const mp4Mimes = [
+    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/mp4;codecs=avc1',
+    'video/mp4'
+  ];
+  const webmMimes = [
+    'video/webm;codecs=vp8,opus',
+    'video/webm;codecs=vp9,opus',
+    'video/webm'
+  ];
+
+  const hasMp4 =
+    typeof MediaRecorder !== 'undefined' && mp4Mimes.some((m) => MediaRecorder.isTypeSupported(m));
+
+  if (hasMp4) {
+    try {
+      return await executeRenderPassWithMime({
+        file,
+        startTime,
+        endTime,
+        resolutionKey,
+        transform,
+        preferredMimes: mp4Mimes,
+        onFrameProgress
+      });
+    } catch {
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+
+  return await executeRenderPassWithMime({
+    file,
+    startTime,
+    endTime,
+    resolutionKey,
+    transform,
+    preferredMimes: [...webmMimes, ...mp4Mimes],
+    onFrameProgress
+  });
+}
+
 async function generateBuiltInSampleVideo(onProgress) {
   const W = 960;
   const H = 540;
@@ -2309,6 +2621,11 @@ async function generateBuiltInSampleVideo(onProgress) {
 
   await new Promise((r) => {
     recorder.onstop = r;
+  });
+  stream.getTracks().forEach((t) => {
+    try {
+      t.stop();
+    } catch {}
   });
   if (audioCtx) audioCtx.close().catch(() => {});
 
@@ -2428,9 +2745,6 @@ function ScoreMetricBar({ label, score, accent = 'cyan' }) {
   );
 }
 
-/**
- * Precision Ruler Tick-Mark Slider matching the uploaded reference UI
- */
 function PrecisionTickSlider({ label, value, min, max, step = 1, unit = '%', onChange }) {
   const trackRef = useRef(null);
   const [dragging, setDragging] = useState(false);
@@ -2533,11 +2847,6 @@ function PrecisionTickSlider({ label, value, min, max, step = 1, unit = '%', onC
   );
 }
 
-/**
- * Live 9:16 Style & Overlay Framing Preview Canvas + Precision Tick Sliders
- * Uses the verified YouTube video thumbnail as the style reference so you can
- * adjust Sumbu X, Sumbu Y, Zoom (overlay scale), and Efek Blur before rendering.
- */
 function LiveStylePreviewEditor({ youtubeMeta, transform, onChangeTransform }) {
   const previewCanvasRef = useRef(null);
   const previewBlurCanvasRef = useRef(null);
@@ -2625,7 +2934,6 @@ function LiveStylePreviewEditor({ youtubeMeta, transform, onChangeTransform }) {
         )}
       </div>
 
-      {/* 9:16 Style Reference Canvas (Strictly uses YouTube Thumbnail) */}
       <div className="relative mx-auto w-full max-w-[225px] aspect-[9/16] rounded-xl overflow-hidden border border-cyan-500/35 shadow-2xl bg-[#051820]">
         <canvas ref={previewCanvasRef} width={360} height={640} className="w-full h-full object-contain block" />
 
@@ -2651,7 +2959,6 @@ function LiveStylePreviewEditor({ youtubeMeta, transform, onChangeTransform }) {
         </div>
       </div>
 
-      {/* Precision Tick Sliders: Sumbu X, Sumbu Y, Zoom (Overlay Scale), Efek Blur */}
       <div className="pt-2 border-t border-slate-800/80 space-y-1">
         <PrecisionTickSlider
           label="Sumbu x"
@@ -2992,12 +3299,10 @@ function ClipResultCard({
         </div>
       </div>
 
-      {/* Main Content Split: Left 9:16 Video Player + Scores | Right Interactive Copy Studio */}
+      {/* Main Content Split */}
       <div className="grid grid-cols-1 lg:grid-cols-12">
-        {/* Left Column: 9:16 Player & Viral Score Breakdown */}
         <div className="lg:col-span-4 p-5 border-b lg:border-b-0 lg:border-r border-slate-800/80 bg-[#0D1016] flex flex-col justify-between gap-5">
           <div>
-            {/* 9:16 Vertical Video Frame */}
             <div className="relative mx-auto w-full max-w-[250px] aspect-[9/16] rounded-xl overflow-hidden bg-[#06181f] border border-slate-700/80 shadow-2xl group">
               {videoUrl ? (
                 <video
@@ -3069,7 +3374,6 @@ function ClipResultCard({
                 </div>
               )}
 
-              {/* Resolution & Duration Overlay Pill */}
               <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between pointer-events-none z-20">
                 <span className="px-2 py-0.5 rounded bg-black/70 backdrop-blur-sm text-[10px] font-mono text-cyan-300 border border-white/10">
                   {clip.resolution === '1080p' ? '1080×1920' : '720×1280'}
@@ -3080,7 +3384,6 @@ function ClipResultCard({
               </div>
             </div>
 
-            {/* Player Controls, Preview Modal & Download */}
             <div className="mt-4 space-y-2 max-w-[260px] mx-auto">
               <div className="flex items-center gap-2">
                 {videoUrl ? (
@@ -3201,7 +3504,6 @@ function ClipResultCard({
             </div>
           </div>
 
-          {/* Pre-Download Video Preview Modal */}
           {showPreviewModal && videoUrl && (
             <div
               role="dialog"
@@ -3264,7 +3566,6 @@ function ClipResultCard({
             </div>
           )}
 
-          {/* Viral Score Card */}
           <div className="bg-[#131822] border border-slate-800 rounded-xl p-4 space-y-3">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">Overall Potential</span>
@@ -3287,10 +3588,8 @@ function ClipResultCard({
           </div>
         </div>
 
-        {/* Right Column: Interactive Copy & Compliance Workbench */}
         <div className="lg:col-span-8 p-5 flex flex-col justify-between gap-4">
           <div>
-            {/* Context Summary Box */}
             <div className="mb-4 p-3.5 rounded-xl bg-slate-900/70 border border-slate-800/80 space-y-1">
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
                 <span className="font-mono text-cyan-400">
@@ -3307,7 +3606,6 @@ function ClipResultCard({
               </p>
             </div>
 
-            {/* Sub-Navigation Tabs */}
             <div className="flex flex-wrap gap-1.5 border-b border-slate-800 pb-3 mb-4" role="tablist">
               {tabs.map((tab) => (
                 <button
@@ -3327,7 +3625,6 @@ function ClipResultCard({
               ))}
             </div>
 
-            {/* TAB 1: INDONESIAN VIRAL HOOKS */}
             {activeTab === 'hooks' && (
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
@@ -3422,7 +3719,6 @@ function ClipResultCard({
               </div>
             )}
 
-            {/* TAB 2: HEADLINES & SUBHEADLINES */}
             {activeTab === 'headlines' && (
               <div className="space-y-5">
                 <div className="space-y-2.5">
@@ -3534,7 +3830,6 @@ function ClipResultCard({
               </div>
             )}
 
-            {/* TAB 3: CAPTIONS & CTAs */}
             {activeTab === 'captions' && (
               <div className="space-y-5">
                 <div className="space-y-2.5">
@@ -3659,7 +3954,6 @@ function ClipResultCard({
               </div>
             )}
 
-            {/* TAB 4: HASHTAGS & MENTIONS */}
             {activeTab === 'hashtags' && (
               <div className="space-y-5">
                 <div className="space-y-2.5">
@@ -3771,7 +4065,6 @@ function ClipResultCard({
               </div>
             )}
 
-            {/* TAB 5: CAMPAIGN BRIEF COMPLIANCE AUDIT */}
             {activeTab === 'compliance' && (
               <div className="space-y-4">
                 <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-900/70 border border-slate-800">
@@ -3967,8 +4260,8 @@ export default function App() {
     setApiStatusMessage('Verifying connection with Google Gemini API...');
     try {
       const result = await GeminiService.validateApiKey(apiKey, appSettings.geminiModel);
-      const activeModel = result?.activeModel || appSettings.geminiModel;
-      if (result?.switched) {
+      const activeModel = result?.activeModel || DEFAULT_GEMINI_MODEL;
+      if (activeModel !== appSettings.geminiModel) {
         const updatedSettings = { ...appSettings, geminiModel: activeModel };
         setAppSettings(updatedSettings);
         StudioDB.saveSettings(updatedSettings).catch(() => {});
@@ -3980,7 +4273,7 @@ export default function App() {
         );
         notify('API Key valid, namun kuota Gemini sedang penuh sementara (HTTP 429).', 'info');
       } else if (result?.switched) {
-        setApiStatusMessage(`Connected (Auto-switched to ${activeModel})`);
+        setApiStatusMessage(`Connected (${activeModel})`);
         notify(`Gemini API key verified! Otomatis menggunakan ${activeModel}.`, 'success');
       } else {
         setApiStatusMessage(`Connected (${activeModel})`);
@@ -4166,7 +4459,8 @@ export default function App() {
     };
 
     try {
-      // STEP 1 — Validating Video
+      let modelToUse = appSettings.geminiModel || DEFAULT_GEMINI_MODEL;
+
       if (resumeFromStep <= 1) {
         updateProgress(1, 6, 'Validating video stream, resolution, and duration...');
         await new Promise((r) => setTimeout(r, 250));
@@ -4174,14 +4468,19 @@ export default function App() {
           throw new Error('Source video file failed metadata validation.');
         }
         if (apiStatus !== 'valid') {
-          await GeminiService.validateApiKey(apiKey, appSettings.geminiModel);
+          const valRes = await GeminiService.validateApiKey(apiKey, modelToUse);
+          modelToUse = valRes?.activeModel || modelToUse;
+          if (modelToUse !== appSettings.geminiModel) {
+            const updatedSettings = { ...appSettings, geminiModel: modelToUse };
+            setAppSettings(updatedSettings);
+            StudioDB.saveSettings(updatedSettings).catch(() => {});
+          }
           setApiStatus('valid');
-          setApiStatusMessage(`Connected (${appSettings.geminiModel})`);
+          setApiStatusMessage(`Connected (${modelToUse})`);
         }
         checkCancelled();
       }
 
-      // STEP 2 — Reading Campaign Brief
       if (resumeFromStep <= 2) {
         updateProgress(2, 14, 'Parsing and structuring Campaign Brief rules...');
         const combinedBrief = [briefFileMeta?.textContent || '', briefManualText.trim()].filter(Boolean).join('\n\n');
@@ -4189,9 +4488,10 @@ export default function App() {
           if (combinedBrief || briefFileMeta?.pdfBase64) {
             snapshot.extractedBriefRules = await GeminiService.summarizeCampaignBrief(
               apiKey,
-              appSettings.geminiModel,
+              modelToUse,
               combinedBrief,
-              briefFileMeta?.pdfBase64 || null
+              briefFileMeta?.pdfBase64 || null,
+              (msg) => updateProgress(2, 16, msg)
             );
             setBriefRules(snapshot.extractedBriefRules);
           } else {
@@ -4211,11 +4511,9 @@ export default function App() {
         checkCancelled();
       }
 
-      // STEP 3 — Analyzing Video Content
       if (resumeFromStep <= 3) {
         updateProgress(3, 25, 'Extracting timestamped frames & audio-visual context across video timeline...');
         if (videoFile) {
-          // Attach full inline video for compact files (<= 6MB); use fast timestamped keyframes for larger files over mobile networks
           if (videoFile.size <= 6 * 1024 * 1024) {
             const base64Video = await fileToBase64(videoFile);
             snapshot.directVideoPayload = {
@@ -4235,7 +4533,6 @@ export default function App() {
         checkCancelled();
       }
 
-      // STEP 4 — Detecting High-Potential Moments
       if (resumeFromStep <= 4) {
         updateProgress(4, 38, 'Analyzing scenes, storytelling arcs, and brief alignment with Gemini AI...');
         const combinedBrief = [briefFileMeta?.textContent || '', briefManualText.trim()].filter(Boolean).join('\n\n');
@@ -4252,7 +4549,7 @@ export default function App() {
 
         const aiResult = await GeminiService.detectMomentsAndGenerateContent({
           apiKey,
-          model: appSettings.geminiModel,
+          model: modelToUse,
           videoTitle: snapshot.sourceTitle,
           videoDuration: snapshot.sourceDuration,
           knownDuration: snapshot.knownDuration,
@@ -4263,8 +4560,15 @@ export default function App() {
           pdfBase64: briefFileMeta?.pdfBase64 || null,
           targetDuration,
           requestedQuantity: clipQuantity,
-          transcriptOrNotes: combinedContext
+          transcriptOrNotes: combinedContext,
+          onStatus: (msg) => updateProgress(4, 41, msg)
         });
+
+        if (LAST_HEALTHY_GEMINI_MODEL && LAST_HEALTHY_GEMINI_MODEL !== appSettings.geminiModel) {
+          const synced = { ...appSettings, geminiModel: LAST_HEALTHY_GEMINI_MODEL };
+          setAppSettings(synced);
+          StudioDB.saveSettings(synced).catch(() => {});
+        }
 
         snapshot.rawMoments = aiResult.moments || [];
         snapshot.quantityNote = aiResult.quantityNote || '';
@@ -4275,7 +4579,6 @@ export default function App() {
         checkCancelled();
       }
 
-      // STEP 5 & 6 — Ranking Candidate Clips & Structuring Hooks/Content
       if (resumeFromStep <= 6) {
         updateProgress(5, 54, 'Validating timestamps, removing overlaps, and ranking candidates...');
         const ranked = validateAndRankMoments(
@@ -4310,7 +4613,6 @@ export default function App() {
         checkCancelled();
       }
 
-      // STEP 7 — Rendering Videos in 9:16 Atmospheric Cinematic Style
       if (resumeFromStep <= 7) {
         const total = snapshot.rankedClips.length;
         for (let i = 0; i < total; i++) {
@@ -4318,6 +4620,10 @@ export default function App() {
           const clip = snapshot.rankedClips[i];
           if (snapshot.renderedBlobs[clip.id]) {
             continue;
+          }
+
+          if (i > 0) {
+            await new Promise((r) => setTimeout(r, 250));
           }
 
           const basePct = 62 + Math.round((i / total) * 28);
@@ -4356,14 +4662,12 @@ export default function App() {
         checkCancelled();
       }
 
-      // STEP 8 — Final Quality Check
       if (resumeFromStep <= 8) {
         updateProgress(8, 95, 'Running final quality and compliance verification...');
         await new Promise((r) => setTimeout(r, 200));
         checkCancelled();
       }
 
-      // STEP 9 — Saving Project to Persistent Database
       updateProgress(9, 98, 'Saving project, clips, and media files to persistent library...');
       const topScore = snapshot.rankedClips[0]?.overallScore || 0;
       const hasFlagged = snapshot.rankedClips.some((c) => c.complianceStatus === 'REVIEW_REQUIRED');
@@ -4484,6 +4788,9 @@ export default function App() {
       const blobsMap = {};
 
       for (let i = 0; i < activeClips.length; i++) {
+        if (i > 0) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
         const clip = activeClips[i];
         notify(`Rendering MP4 Clip #${i + 1} of ${activeClips.length}...`, 'info');
         const rendered = await renderAtmosphericCinematicClip({
@@ -5112,7 +5419,6 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* D1. CLIPPING STYLE + YOUTUBE THUMBNAIL PREVIEW + SUMBU X / Y / ZOOM / BLUR */}
                     <div className="space-y-3">
                       <label className="block text-xs font-semibold uppercase tracking-wider text-slate-400">
                         D1. Clipping Style & Overlay Controls
@@ -5152,7 +5458,6 @@ export default function App() {
                       />
                     </div>
 
-                    {/* D2. RESOLUTION */}
                     <div className="space-y-2">
                       <label className="block text-xs font-semibold uppercase tracking-wider text-slate-400">
                         D2. Output Resolution (9:16 Vertical)
@@ -5179,7 +5484,6 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* D3. CLIP DURATION (INCLUDING SESUAIKAN KONTEKS KLIP) */}
                     <div className="space-y-2">
                       <label className="block text-xs font-semibold uppercase tracking-wider text-slate-400">
                         D3. Target Clip Duration
@@ -5213,7 +5517,6 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* D4. NUMBER OF CLIPS */}
                     <div className="space-y-2">
                       <label
                         htmlFor="clip-quantity-select"
@@ -5240,7 +5543,6 @@ export default function App() {
                       </p>
                     </div>
 
-                    {/* PRE-FLIGHT CHECKLIST & PRIMARY GENERATE BUTTON */}
                     <div className="pt-4 border-t border-slate-800 space-y-3">
                       <div className="space-y-1.5 text-xs">
                         <div className="flex items-center justify-between">
@@ -5348,7 +5650,6 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Overall Progress Bar & Live Metrics */}
                 <div className="space-y-3">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-medium text-slate-300">
@@ -5393,7 +5694,6 @@ export default function App() {
                   </div>
                 )}
 
-                {/* 9-Step Pipeline List */}
                 <div className="space-y-2">
                   {PIPELINE_STEPS.map((step) => {
                     const isDone =
@@ -5835,7 +6135,7 @@ export default function App() {
                     className="w-full rounded-lg bg-[#0A0D12] border border-slate-800 px-3 py-2 text-sm font-mono text-cyan-300"
                   />
                   <p className="text-[11px] text-slate-500 mt-1">
-                    Recommended supported model: <code className="text-slate-300">gemini-3-flash-preview</code>
+                    Recommended supported model: <code className="text-slate-300">gemini-3.8-flash</code>
                   </p>
                 </div>
 
